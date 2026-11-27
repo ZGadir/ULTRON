@@ -28,6 +28,10 @@ class Window:
         self.busy = False
         self.recording = False
         self.record_timer = None
+        # Track continuous listening and allow cancellation
+        # without blocking the interface.
+        self.hands_free = False
+        self.hands_free_stop = threading.Event()
 
         root.title('ULTRON | Conversation')
         root.configure(bg=BG)
@@ -45,7 +49,7 @@ class Window:
         header.grid(row=0, column=0, sticky='ew', pady=(0, 14))
         header.columnconfigure(0, weight=1)
         ttk.Label(header, text='ULTRON', style='Title.TLabel').grid(row=0, column=0, sticky='w')
-        ttk.Label(header, text='LOCAL COMPANION   /   v0.2', style='Muted.TLabel').grid(row=1, column=0, sticky='w')
+        ttk.Label(header, text='LOCAL COMPANION   /   v0.3', style='Muted.TLabel').grid(row=1, column=0, sticky='w')
         self.clear_btn = ttk.Button(header, text='+  New chat', command=self.clear)
         self.clear_btn.grid(row=0, column=1, rowspan=2, sticky='e')
 
@@ -78,6 +82,45 @@ class Window:
                   command=lambda v: self.humor_label.configure(text=f'Humour {int(float(v))}%')).grid(row=0, column=1, sticky='ew', padx=8)
         ttk.Label(humor_row, text='Playful', style='PanelMuted.TLabel').grid(row=0, column=2, sticky='e')
 
+        # Audio device selectors allow independent control
+        # of microphone input and ULTRON's voice output.
+        audio_row = ttk.Frame(settings, style='Panel.TFrame')
+        audio_row.grid(row=3, column=0, columnspan=4,
+                       sticky='ew', pady=(13, 0))
+        audio_row.columnconfigure(0, weight=1)
+        audio_row.columnconfigure(1, weight=1)
+
+        self.input_devices = {'System Default': None}
+        self.output_devices = {'System Default': None}
+        self.input_device = tk.StringVar(value='System Default')
+        self.output_device = tk.StringVar(value='System Default')
+
+        ttk.Label(audio_row, text='MICROPHONE INPUT',
+                  style='PanelMuted.TLabel').grid(row=0, column=0, sticky='w')
+        ttk.Label(audio_row, text='AUDIO OUTPUT',
+                  style='PanelMuted.TLabel').grid(row=0, column=1, sticky='w')
+
+        self.input_box = ttk.Combobox(
+            audio_row, textvariable=self.input_device,
+            values=('System Default',), state='readonly', width=25
+        )
+        self.input_box.grid(row=1, column=0, sticky='ew',
+                            padx=(0, 10), pady=(4, 0))
+
+        self.output_box = ttk.Combobox(
+            audio_row, textvariable=self.output_device,
+            values=('System Default',), state='readonly', width=25
+        )
+        self.output_box.grid(row=1, column=1, sticky='ew',
+                             padx=(0, 10), pady=(4, 0))
+
+        self.refresh_audio_btn = ttk.Button(
+            audio_row, text='Refresh devices', command=self.refresh_audio_devices
+        )
+        self.refresh_audio_btn.grid(row=1, column=2, sticky='ew', pady=(4, 0))
+        self.input_box.bind('<<ComboboxSelected>>', self.apply_audio_devices)
+        self.output_box.bind('<<ComboboxSelected>>', self.apply_audio_devices)
+
         transcript = ttk.Frame(body, style='Panel.TFrame', padding=(1, 1))
         transcript.grid(row=2, column=0, sticky='nsew')
         transcript.columnconfigure(0, weight=1)
@@ -105,6 +148,16 @@ class Window:
         self.mic_btn.grid(row=0, column=1, padx=(0, 8), sticky='ns')
         self.send_btn = ttk.Button(composer, text='Send', command=self.send, style='Accent.TButton', width=8)
         self.send_btn.grid(row=0, column=2, sticky='ns')
+        # Allow continuous voice conversations independently
+        # of the existing manual microphone controls.
+        self.hands_free_btn = ttk.Button(
+            composer,
+            text='Hands-free: OFF',
+            command=self.toggle_hands_free
+        )
+        self.hands_free_btn.grid(
+            row=0, column=3, padx=(8, 0), sticky='ns'
+        )
 
         bottom = ttk.Frame(body)
         bottom.grid(row=4, column=0, sticky='ew', pady=(9, 0))
@@ -114,6 +167,7 @@ class Window:
         ttk.Label(bottom, text='Enter to send', style='Muted.TLabel').grid(row=0, column=1, sticky='e', padx=(8, 0))
 
         self.append('System', 'Ready when you are. Type a message or start your microphone.')
+        self.refresh_audio_devices()
         # Set a sensible initial size and center the window. Explicit small text
         # dimensions prevent Tk's natural text size from pushing controls out.
         root.update_idletasks()
@@ -182,12 +236,26 @@ class Window:
         self.log.see('end')
         self.log.configure(state='disabled')
 
-    # Toggle the busy flag and enable or disable chat controls.
-    # Pending work uses this to prevent overlapping requests and settings changes.
     def set_busy(self, value):
+        # Prevent overlapping microphone, playback and AI tasks
+        # while allowing hands-free mode to be switched off.
         self.busy = value
-        for b in (self.send_btn,self.mic_btn,self.clear_btn,self.preview_btn): b.configure(state='disabled' if value else 'normal')
+
+        for b in (
+            self.send_btn,
+            self.mic_btn,
+            self.clear_btn,
+            self.preview_btn
+        ):
+            b.configure(state='disabled' if value else 'normal')
+
         self.model_box.configure(state='disabled' if value else 'readonly')
+        self.hands_free_btn.configure(
+            state='normal'
+            if self.hands_free or not (value or self.recording)
+            else 'disabled'
+        )
+        self.update_audio_controls()
 
     # Start a background thread for the supplied task.
     # Ollama requests and audio processing use this to keep the window responsive.
@@ -206,6 +274,44 @@ class Window:
         names = chat.models()
         if not names: raise RuntimeError('No local models found. Check ollama list and storage path.')
         self.events.put(('models',names))
+
+    def refresh_audio_devices(self):
+        # Populate the dropdowns while preserving valid existing selections.
+        if self.busy or self.recording:
+            return
+
+        try:
+            inputs, outputs = self.audio.get_devices()
+        except Exception as e:
+            self.append('System', f'Audio discovery failed: {e}')
+            return
+
+        self.input_devices = inputs
+        self.output_devices = outputs
+        self.input_box.configure(values=list(inputs))
+        self.output_box.configure(values=list(outputs))
+
+        if self.input_device.get() not in inputs:
+            self.input_device.set('System Default')
+        if self.output_device.get() not in outputs:
+            self.output_device.set('System Default')
+
+        self.apply_audio_devices()
+
+    def apply_audio_devices(self, event=None):
+        # Pass the selected device IDs to the audio backend.
+        if self.busy or self.recording:
+            return
+
+        self.audio.input_device = self.input_devices.get(self.input_device.get())
+        self.audio.output_device = self.output_devices.get(self.output_device.get())
+
+    def update_audio_controls(self):
+        # Prevent device changes during active audio tasks.
+        locked = self.busy or self.recording
+        self.input_box.configure(state='disabled' if locked else 'readonly')
+        self.output_box.configure(state='disabled' if locked else 'readonly')
+        self.refresh_audio_btn.configure(state='disabled' if locked else 'normal')
 
     # Read the selected model, humour level, voice, and mute state.
     # Event handlers snapshot these values on the UI thread before starting workers.
@@ -241,6 +347,48 @@ class Window:
             self.audio.speak(answer,voice)
         self.events.put(('timing',f'Last AI response: {elapsed:.1f}s'))
 
+    def toggle_hands_free(self):
+        # Start or cancel continuous voice conversations
+        # from the interface without overlapping audio tasks.
+        if self.hands_free:
+            self.hands_free = False
+            self.hands_free_stop.set()
+            self.hands_free_btn.configure(text='Hands-free: OFF')
+            self.set_busy(self.busy)
+            self.status.set('Stopping hands-free...')
+            return
+
+        if self.busy or self.recording:
+            return
+
+        self.hands_free = True
+        self.hands_free_stop.clear()
+        self.hands_free_btn.configure(text='Hands-free: ON')
+        self.start_hands_free_turn()
+
+    def start_hands_free_turn(self):
+        # Start one listening cycle using the current
+        # conversation and voice settings.
+        self.set_busy(True)
+        self.status.set('Listening...')
+        self.work(self.hands_free_turn, self.settings())
+
+    def hands_free_turn(self, settings):
+        # Capture one spoken message and reuse the existing
+        # conversation system to generate and speak a reply.
+        samples = self.audio.listen_once(
+            stop_event=self.hands_free_stop
+        )
+
+        if self.hands_free_stop.is_set() or len(samples) == 0:
+            return
+
+        self.events.put(('status', 'Transcribing...'))
+        text = self.audio.transcribe(samples)
+
+        if text and not self.hands_free_stop.is_set():
+            self.respond(text, settings)
+
     # Toggle microphone recording and dispatch speech recognition when recording ends.
     # The microphone button and the recording timeout both use this handler.
     def mic(self):
@@ -249,8 +397,15 @@ class Window:
             try: self.audio.start()
             except Exception as e: self.append('System',str(e)); return
             self.recording=True; self.mic_btn.configure(text='Stop & send'); self.status.set('Listening... (60 seconds maximum)')
-            for b in (self.send_btn,self.clear_btn,self.preview_btn): b.configure(state='disabled')
+            for b in (
+                self.send_btn,
+                self.clear_btn,
+                self.preview_btn,
+                self.hands_free_btn
+            ):
+                b.configure(state='disabled')
             self.record_timer=self.root.after(60000,self.mic)
+            self.update_audio_controls()
         else:
             if self.record_timer is not None: self.root.after_cancel(self.record_timer); self.record_timer=None
             self.recording=False; self.mic_btn.configure(text='Start mic'); self.set_busy(True)
@@ -289,8 +444,12 @@ class Window:
                     self.append(*value)
 
                 elif kind == 'error':
+                    # Stop continuous listening after an error
+                    # to prevent repeated failed recording attempts.
+                    if self.hands_free:
+                        self.toggle_hands_free()
                     self.append('System', value)
-                    self.status.set('Error — see chat')
+                    self.status.set('Error - see chat')
 
                 elif kind in ('status', 'timing'):
                     self.status.set(value)
@@ -302,11 +461,16 @@ class Window:
                     self.status.set('Ready')
 
                 elif kind == 'done':
-                    self.set_busy(False)
-                    if not self.status.get().startswith(
-                        ('Last AI', 'Error')
-                    ):
-                        self.status.set('Ready')
+                    # Resume listening only after the previous
+                    # response and voice playback have finished.
+                    if self.hands_free:
+                        self.start_hands_free_turn()
+                    else:
+                        self.set_busy(False)
+                        if not self.status.get().startswith(
+                            ('Last AI', 'Error')
+                        ):
+                            self.status.set('Ready')
 
         except queue.Empty:
             pass
@@ -316,6 +480,9 @@ class Window:
     # Stop active recording, cancel timers, and close the window when idle.
     # The window manager calls this to release the microphone and UI resources.
     def close(self):
+        # Cancel automatic listening before closing the window.
+        if self.hands_free:
+            self.toggle_hands_free()
         if self.busy:
             self.status.set('Please finish the current turn before closing.'); return
         if self.recording:

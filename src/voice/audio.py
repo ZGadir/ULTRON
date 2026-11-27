@@ -19,6 +19,27 @@ class Audio:
         self.frames = []
         self.count = 0
         self.rate = 16000
+        # Store the selected audio devices for recording and playback.
+        # None uses the default device provided by sounddevice.
+        self.input_device = None
+        self.output_device = None
+
+    def get_devices(self):
+        # Discover available audio devices for the settings dropdowns.
+        # Include driver names to distinguish duplicate devices.
+        import sounddevice as sd
+
+        inputs = {'System Default': None}
+        outputs = {'System Default': None}
+        hostapis = sd.query_hostapis()
+        for index, device in enumerate(sd.query_devices()):
+            driver = hostapis[device['hostapi']]['name']
+            name = f"{index}: {device['name']} ({driver})"
+            if device['max_input_channels'] > 0:
+                inputs[name] = index
+            if device['max_output_channels'] > 0:
+                outputs[name] = index
+        return inputs, outputs
 
     # Open and start a mono microphone stream at the device's native sample rate.
     # The microphone button calls this at the beginning of each recording.
@@ -27,7 +48,10 @@ class Audio:
         self.frames = []
         self.count = 0
         # Use device's native rate; some Windows microphones reject 16 kHz.
-        self.rate = int(sd.query_devices(kind='input')['default_samplerate'])
+        self.rate = int(sd.query_devices(
+            device=self.input_device,
+            kind='input'
+        )['default_samplerate'])
         # Copy incoming audio blocks into the buffer, up to 60 seconds of samples.
         # Sounddevice calls this during recording so Stop can collect the captured audio.
         def callback(indata, frames, time, status):
@@ -36,7 +60,13 @@ class Audio:
                 block = indata[:remaining].copy()
                 self.frames.append(block)
                 self.count += len(block)
-        stream = sd.InputStream(samplerate=self.rate, channels=1, dtype='float32', callback=callback)
+        stream = sd.InputStream(
+            device=self.input_device,
+            samplerate=self.rate,
+            channels=1,
+            dtype='float32',
+            callback=callback
+        )
         try:
             stream.start()
         except Exception:
@@ -63,6 +93,88 @@ class Audio:
             audio = resample_poly(audio, 16000 // divisor, self.rate // divisor).astype(np.float32)
         return audio
 
+    def listen_once(self, threshold=0.015, stop_event=None):
+        # Automatically capture one spoken message using microphone
+        # volume and silence detection, without pressing Stop.
+        import numpy as np
+        import sounddevice as sd
+        from collections import deque
+
+        if self.stream is not None:
+            raise RuntimeError("Manual recording is already active.")
+
+        rate = int(sd.query_devices(
+            device=self.input_device,
+            kind='input'
+        )['default_samplerate'])
+        block_size = int(rate * 0.03)
+
+        # Retain recent audio so the beginning of speech is not clipped.
+        recent = deque(maxlen=10)
+        chunks = []
+
+        started = False
+        consecutive = 0
+        silence = 0
+        waited = 0
+        recorded = 0
+
+        with sd.InputStream(
+            device=self.input_device,
+            samplerate=rate,
+            channels=1,
+            dtype='float32',
+            blocksize=block_size
+        ) as stream:
+
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    return np.array([], dtype=np.float32)
+
+                block, _ = stream.read(block_size)
+
+                # Measure microphone volume to detect possible speech.
+                volume = float(np.sqrt(np.mean(block ** 2)))
+                active = volume >= threshold
+
+                if not started:
+                    recent.append(block.copy())
+                    waited += len(block)
+                    consecutive = consecutive + 1 if active else 0
+
+                    if consecutive >= 3:
+                        started = True
+                        chunks.extend(recent)
+
+                    elif waited >= rate * 15:
+                        return np.array([], dtype=np.float32)
+                else:
+                    chunks.append(block.copy())
+                    recorded += len(block)
+                    silence = 0 if active else silence + len(block)
+
+                    # Finish recording after sufficient silence
+                    # or when the maximum duration is reached.
+                    if silence >= rate * 1.5 or recorded >= rate * 30:
+                        break
+
+        if not chunks:
+            return np.array([], dtype=np.float32)
+
+        audio = np.concatenate(chunks).ravel()
+
+        # Convert captured audio to Whisper's required sample rate.
+        if rate != 16000:
+            from scipy.signal import resample_poly
+            from math import gcd
+
+            divisor = gcd(rate, 16000)
+            audio = resample_poly(
+                audio, 16000 // divisor, rate // divisor
+            ).astype(np.float32)
+
+        return audio
+
     # Convert captured audio to English text with the cached Whisper model.
     # The microphone worker uses the transcript as the user's chat message.
     def transcribe(self, audio):
@@ -86,5 +198,6 @@ class Audio:
         text = re.sub(r'[*`#_]', '', text).strip()
         if text:
             samples, rate = self.kokoro.create(text, voice=voice, speed=0.98, lang='en-gb' if voice.startswith('b') else 'en-us')
-            sd.play(samples, rate)
+            # Route ULTRON's voice through the selected output device.
+            sd.play(samples, rate, device=self.output_device)
             sd.wait()

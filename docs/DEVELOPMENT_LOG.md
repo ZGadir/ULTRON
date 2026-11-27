@@ -1,93 +1,64 @@
-# ULTRON v0.2
+# Development log
+- Phase 0: Python, Git, NVIDIA, Ollama and model migrated to D: with manually started server; normal restart still needs verification.
+- Phase 1: Qwen conversation testing showed excessive reasoning and forced roleplay. v0.1 uses non-thinking chat, neutral friend persona and adjustable humour. Gemma remains optional comparison candidate.
+- v0.1 source prepared: desktop chat, session context, microphone capture, local transcription, CPU preset TTS, setup and tests. Windows end-to-end validation pending.
+- Future: custom voice, long-term memory, gaming mode, avatar, screen awareness, optional subscription integration. Do not publish personal recordings, credentials, model weights or memory.
 
-A local AI desktop companion for Windows, designed for natural conversations, humour, voice interactions and future desktop assistance.
+## v0.2 — Humour & Personality
 
-Runs locally without paid APIs or cloud chat.
+**Date:** 27 November 2026
 
-## Features
+### Completed
+- Compared Qwen and Gemma.
+- Selected Gemma 3 4B as the default model.
+- Implemented probability-based humour control.
+- Set default humour to 35%.
+- Improved personality and banter instructions.
+- Implemented standalone stage direction filtering.
+- Added explanatory code comments.
 
-- Local AI conversations through Ollama.
-- Gemma 3 4B as the default model.
-- Support for switching between installed AI models.
-- Adjustable humour with a default of 35%.
-- Conversational personality and friendly banter.
-- Microphone input and voice output.
-- Multiple selectable voice presets.
-- Automatic filtering of standalone roleplay actions.
-- Modern desktop interface.
+### Testing
+- All four automated tests passed.
+- Manual conversation and microphone testing completed.
 
-## Installation
+### Known limitations
+- Inconsistent humour and weak comebacks.
+- Excessive follow-up questions.
+- Occasional hallucinations and roleplay.
+- Conversational settings control deferred to v0.6.
 
-### Requirements
+### Git commit
+`20468c2`
 
-- Windows
-- Python 3.11 (64-bit)
-- Ollama
-- Internet connection for initial setup
+---
 
-Download the recommended model:
+## v0.3 — Hands-free Voice & Audio Settings
 
-```powershell
-ollama pull gemma3:4b
-```
+**Date:** 27 November 2026
 
-Ensure the Ollama server is running at `127.0.0.1:11434`.
+### Completed
+- Automatic speech and silence detection.
+- Continuous hands-free conversation loop.
+- Hands-free ON/OFF toggle.
+- Conversation status indicators.
+- Increased silence delay to 1.5 seconds.
+- Selectable input and output devices.
+- Audio device refresh.
+- Audio controls locked during active recording and processing.
+- Sequential listening and playback.
 
-From PowerShell inside the project folder:
+### Testing
+- All four regression tests passed.
+- Hands-free conversations tested successfully.
+- Audio device selection tested successfully.
+- Improved silence timing confirmed.
 
-```powershell
-.\setup.cmd
-.\run.cmd
-```
+### Known limitations
+- Cannot interrupt voice playback.
+- Audio device selections reset on restart.
+- Newly connected devices may require restarting.
+- Occasional transcription errors and hallucinations.
+- Inline stage directions and inconsistent humour.
 
-## Usage
-
-- Select an installed AI model.
-- Adjust the humour slider.
-- Select and preview a voice.
-- Type messages or use the microphone.
-- Use New Chat to clear conversation history.
-- Use Mute to disable voice output on subsequent turns.
-
-Conversations are not permanently stored. Microphone recordings are limited to 60 seconds. Voice interactions are currently turn-based.
-
-Speech processing uses the CPU, while Ollama can utilise the GPU.
-
-## Testing
-
-Run automated tests:
-
-```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
-```
-
-Current results: **4/4 tests passed.**
-
-## Known Limitations
-
-- Inconsistent humour and banter quality.
-- Occasional unnecessarily long responses.
-- Occasional hallucinations and transcription errors.
-- Limited Ultron-inspired personality.
-- No persistent memory.
-- No hands-free listening.
-- No automatic gaming suspension.
-
-## Development Roadmap
-
-| Version | Milestone | Status |
-|---|---|---|
-| v0.1 | Conversation prototype and UI | Complete |
-| v0.2 | Humour and personality | Complete |
-| v0.3 | Hands-free voice conversations | Next |
-| v0.4 | Custom voice import | Planned |
-| v0.5 | Persistent memory | Planned |
-| v0.6 | Desktop commands and settings | Planned |
-| v0.7 | Automatic gaming mode | Planned |
-| v0.8 | Screen awareness | Planned |
-| v0.9 | ChatGPT integration | Planned |
-| v1.0 | Desktop avatar and polish | Planned |
-
-## Development History
-
-See [DEVELOPMENT_LOG.md](docs/DEVELOPMENT_LOG.md) for detailed changes, testing results, development decisions and known issues.
+### Next milestone
+v0.3.1 — Barge-in (voice interruption).

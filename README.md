@@ -1,4 +1,4 @@
-# ULTRON v0.2
+# ULTRON v0.3
 
 A local AI desktop companion for Windows, designed for natural conversations, humour, voice interactions and future desktop assistance.
 
@@ -12,6 +12,11 @@ Runs locally without paid APIs or cloud chat.
 - Adjustable humour with a default of 35%.
 - Conversational personality and friendly banter.
 - Microphone input and voice output.
+- Continuous hands-free voice conversations.
+- Automatic speech and silence detection.
+- Selectable microphone and audio output devices.
+- Audio device refresh.
+- Real-time conversation status indicators.
 - Multiple selectable voice presets.
 - Automatic filtering of standalone roleplay actions.
 - Modern desktop interface.
@@ -46,10 +51,12 @@ From PowerShell inside the project folder:
 - Adjust the humour slider.
 - Select and preview a voice.
 - Type messages or use the microphone.
+- Turn on Hands-free to start automatic listening. ULTRON resumes listening after each response and any voice playback. Turn off Hands-free to stop.
+- Choose your microphone and audio output in the settings panel. Use Refresh devices to update the lists.
 - Use New Chat to clear conversation history.
 - Use Mute to disable voice output on subsequent turns.
 
-Conversations are not permanently stored. Microphone recordings are limited to 60 seconds. Voice interactions are currently turn-based.
+Conversations are not permanently stored. Manual microphone recordings are limited to 60 seconds. Hands-free mode captures each spoken turn automatically.
 
 Speech processing uses the CPU, while Ollama can utilise the GPU.
 
@@ -70,7 +77,9 @@ Current results: **4/4 tests passed.**
 - Occasional hallucinations and transcription errors.
 - Limited Ultron-inspired personality.
 - No persistent memory.
-- No hands-free listening.
+- Cannot interrupt ULTRON while it is speaking.
+- Audio device selections reset on restart.
+- Newly connected devices may require an application restart.
 - No automatic gaming suspension.
 
 ## Development Roadmap
@@ -79,7 +88,8 @@ Current results: **4/4 tests passed.**
 |---|---|---|
 | v0.1 | Conversation prototype and UI | Complete |
 | v0.2 | Humour and personality | Complete |
-| v0.3 | Hands-free voice conversations | Next |
+| v0.3 | Hands-free voice and audio settings | Complete |
+| v0.3.1 | Voice interruption (barge-in) | Next |
 | v0.4 | Custom voice import | Planned |
 | v0.5 | Persistent memory | Planned |
 | v0.6 | Desktop commands and settings | Planned |
