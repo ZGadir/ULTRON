@@ -1,4 +1,4 @@
-# ULTRON v0.3
+# ULTRON v0.3.1
 
 A local AI desktop companion for Windows, designed for natural conversations, humour, voice interactions and future desktop assistance.
 
@@ -12,10 +12,9 @@ Runs locally without paid APIs or cloud chat.
 - Adjustable humour with a default of 35%.
 - Conversational personality and friendly banter.
 - Microphone input and voice output.
-- Continuous hands-free voice conversations.
-- Automatic speech and silence detection.
-- Selectable microphone and audio output devices.
-- Audio device refresh.
+- Continuous hands-free voice conversations with automatic speech and silence detection.
+- Hands-free voice interruption (barge-in).
+- Selectable microphone and audio output devices with a refresh control.
 - Real-time conversation status indicators.
 - Multiple selectable voice presets.
 - Automatic filtering of standalone roleplay actions.
@@ -51,12 +50,12 @@ From PowerShell inside the project folder:
 - Adjust the humour slider.
 - Select and preview a voice.
 - Type messages or use the microphone.
-- Turn on Hands-free to start automatic listening. ULTRON resumes listening after each response and any voice playback. Turn off Hands-free to stop.
-- Choose your microphone and audio output in the settings panel. Use Refresh devices to update the lists.
+- Turn on **Hands-free** for continuous listening. Speak during a reply to interrupt playback and start your next turn. ULTRON resumes listening automatically after each response.
+- Choose your microphone and audio output in the settings panel. Use **Refresh devices** to update the lists.
 - Use New Chat to clear conversation history.
 - Use Mute to disable voice output on subsequent turns.
 
-Conversations are not permanently stored. Manual microphone recordings are limited to 60 seconds. Hands-free mode captures each spoken turn automatically.
+Conversations are not permanently stored. Manual microphone recordings are limited to 60 seconds.
 
 Speech processing uses the CPU, while Ollama can utilise the GPU.
 
@@ -77,7 +76,8 @@ Current results: **4/4 tests passed.**
 - Occasional hallucinations and transcription errors.
 - Limited Ultron-inspired personality.
 - No persistent memory.
-- Cannot interrupt ULTRON while it is speaking.
+- Voice interruption is available only in hands-free mode.
+- Background noise or speaker audio picked up by the microphone can trigger an interruption.
 - Audio device selections reset on restart.
 - Newly connected devices may require an application restart.
 - No automatic gaming suspension.
@@ -89,8 +89,8 @@ Current results: **4/4 tests passed.**
 | v0.1 | Conversation prototype and UI | Complete |
 | v0.2 | Humour and personality | Complete |
 | v0.3 | Hands-free voice and audio settings | Complete |
-| v0.3.1 | Voice interruption (barge-in) | Next |
-| v0.4 | Custom voice import | Planned |
+| v0.3.1 | Voice interruption (barge-in) | Complete |
+| v0.4 | Custom voice import | Next |
 | v0.5 | Persistent memory | Planned |
 | v0.6 | Desktop commands and settings | Planned |
 | v0.7 | Automatic gaming mode | Planned |

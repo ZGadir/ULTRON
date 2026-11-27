@@ -49,7 +49,7 @@ class Window:
         header.grid(row=0, column=0, sticky='ew', pady=(0, 14))
         header.columnconfigure(0, weight=1)
         ttk.Label(header, text='ULTRON', style='Title.TLabel').grid(row=0, column=0, sticky='w')
-        ttk.Label(header, text='LOCAL COMPANION   /   v0.3', style='Muted.TLabel').grid(row=1, column=0, sticky='w')
+        ttk.Label(header, text='LOCAL COMPANION   /   v0.3.1', style='Muted.TLabel').grid(row=1, column=0, sticky='w')
         self.clear_btn = ttk.Button(header, text='+  New chat', command=self.clear)
         self.clear_btn.grid(row=0, column=1, rowspan=2, sticky='e')
 
@@ -328,24 +328,91 @@ class Window:
 
     # Generate a reply, update conversation history, and play speech when enabled.
     # Typed messages and recognised speech use this same conversation flow.
-    def respond(self,text,settings):
-        model,humor,voice,mute = settings
-        self.events.put(('message',('You',text)))
-        self.events.put(('status','Responding...'))
-        start=time.perf_counter()
-        # Generate a conversational reply using the selected
-        # model, conversation history and humour setting.
+    def respond(self, text, settings, barge_in=False):
+        model, humor, voice, mute = settings
+
+        self.events.put(('message', ('You', text)))
+        self.events.put(('status', 'Responding...'))
+
+        start = time.perf_counter()
+
         answer = chat.reply(model, self.history, text, humor)
-        # Clean the generated reply before displaying it
-        # and passing it to the speech engine.
         answer = chat.clean_response(answer)
-        self.history.extend([{'role':'user','content':text},{'role':'assistant','content':answer}]); self.history=self.history[-16:]
-        elapsed=time.perf_counter()-start
-        self.events.put(('message',('ULTRON',answer)))
+
+        self.history.extend([
+            {'role': 'user', 'content': text},
+            {'role': 'assistant', 'content': answer}
+        ])
+        self.history = self.history[-16:]
+
+        elapsed = time.perf_counter() - start
+        self.events.put(('message', ('ULTRON', answer)))
+
+        interruption = None
+
         if not mute:
-            self.events.put(('status',f'Speaking | AI response: {elapsed:.1f}s'))
-            self.audio.speak(answer,voice)
-        self.events.put(('timing',f'Last AI response: {elapsed:.1f}s'))
+            self.events.put((
+                'status',
+                f'Speaking | AI response: {elapsed:.1f}s'
+            ))
+
+            # Enable interruption only during hands-free conversations.
+            # Manual conversations retain their original playback behaviour.
+            if barge_in:
+                if not self.hands_free_stop.is_set():
+                    interruption = self.speak_with_barge_in(answer, voice)
+            else:
+                self.audio.speak(answer, voice)
+
+        self.events.put((
+            'timing',
+            f'Last AI response: {elapsed:.1f}s'
+        ))
+
+        return interruption
+
+    def speak_with_barge_in(self, text, voice):
+        # Run playback and microphone monitoring simultaneously
+        # during hands-free replies.
+        cancel = threading.Event()
+        finished = threading.Event()
+        errors = []
+
+        def playback():
+            try:
+                self.audio.speak(text, voice, stop_event=cancel)
+            except Exception as error:
+                errors.append(error)
+            finally:
+                finished.set()
+
+        def interrupt():
+            # Cancel playback while the microphone continues
+            # recording the user's interruption.
+            cancel.set()
+            self.events.put(('status', 'Interrupted | Listening...'))
+
+        worker = threading.Thread(target=playback, daemon=True)
+        worker.start()
+
+        try:
+            samples = self.audio.listen_once(
+                stop_event=self.hands_free_stop,
+                on_speech=interrupt,
+                idle_stop_event=finished
+            )
+        finally:
+            # Ensure playback stops and the worker closes before
+            # another conversation turn begins.
+            if not finished.is_set():
+                cancel.set()
+
+            worker.join()
+
+        if errors:
+            raise errors[0]
+
+        return samples
 
     def toggle_hands_free(self):
         # Start or cancel continuous voice conversations
@@ -374,20 +441,27 @@ class Window:
         self.work(self.hands_free_turn, self.settings())
 
     def hands_free_turn(self, settings):
-        # Capture one spoken message and reuse the existing
-        # conversation system to generate and speak a reply.
+        # Capture the initial spoken message.
         samples = self.audio.listen_once(
             stop_event=self.hands_free_stop
         )
 
-        if self.hands_free_stop.is_set() or len(samples) == 0:
-            return
+        # Process interruptions as new messages without
+        # discarding their previously recorded audio.
+        while samples is not None and len(samples) > 0:
 
-        self.events.put(('status', 'Transcribing...'))
-        text = self.audio.transcribe(samples)
+            if self.hands_free_stop.is_set():
+                return
 
-        if text and not self.hands_free_stop.is_set():
-            self.respond(text, settings)
+            self.events.put(('status', 'Transcribing...'))
+            text = self.audio.transcribe(samples)
+
+            if not text or self.hands_free_stop.is_set():
+                return
+
+            samples = self.respond(
+                text, settings, barge_in=True
+            )
 
     # Toggle microphone recording and dispatch speech recognition when recording ends.
     # The microphone button and the recording timeout both use this handler.

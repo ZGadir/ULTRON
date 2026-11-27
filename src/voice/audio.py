@@ -93,9 +93,11 @@ class Audio:
             audio = resample_poly(audio, 16000 // divisor, self.rate // divisor).astype(np.float32)
         return audio
 
-    def listen_once(self, threshold=0.015, stop_event=None):
-        # Automatically capture one spoken message using microphone
-        # volume and silence detection, without pressing Stop.
+    def listen_once(self, threshold=0.015, stop_event=None,
+                    on_speech=None, idle_stop_event=None):
+
+        # Capture speech automatically and notify the playback
+        # system when the user begins speaking.
         import numpy as np
         import sounddevice as sd
         from collections import deque
@@ -107,9 +109,11 @@ class Audio:
             device=self.input_device,
             kind='input'
         )['default_samplerate'])
+
         block_size = int(rate * 0.03)
 
-        # Retain recent audio so the beginning of speech is not clipped.
+        # Preserve recent audio to avoid losing the first
+        # words when an interruption is detected.
         recent = deque(maxlen=10)
         chunks = []
 
@@ -128,12 +132,18 @@ class Audio:
         ) as stream:
 
             while True:
+                # Cancel listening when hands-free mode is disabled.
                 if stop_event is not None and stop_event.is_set():
                     return np.array([], dtype=np.float32)
 
+                # Stop monitoring when playback finishes,
+                # unless the user has already started speaking.
+                if not started and idle_stop_event is not None:
+                    if idle_stop_event.is_set():
+                        return np.array([], dtype=np.float32)
+
                 block, _ = stream.read(block_size)
 
-                # Measure microphone volume to detect possible speech.
                 volume = float(np.sqrt(np.mean(block ** 2)))
                 active = volume >= threshold
 
@@ -146,15 +156,18 @@ class Audio:
                         started = True
                         chunks.extend(recent)
 
-                    elif waited >= rate * 15:
+                        # Trigger playback cancellation while
+                        # continuing to record the interruption.
+                        if on_speech is not None:
+                            on_speech()
+
+                    elif idle_stop_event is None and waited >= rate * 15:
                         return np.array([], dtype=np.float32)
                 else:
                     chunks.append(block.copy())
                     recorded += len(block)
                     silence = 0 if active else silence + len(block)
 
-                    # Finish recording after sufficient silence
-                    # or when the maximum duration is reached.
                     if silence >= rate * 1.5 or recorded >= rate * 30:
                         break
 
@@ -163,7 +176,7 @@ class Audio:
 
         audio = np.concatenate(chunks).ravel()
 
-        # Convert captured audio to Whisper's required sample rate.
+        # Resample microphone audio for Whisper transcription.
         if rate != 16000:
             from scipy.signal import resample_poly
             from math import gcd
@@ -189,15 +202,76 @@ class Audio:
 
     # Synthesise text with the selected Kokoro voice and play the resulting audio.
     # Voice previews and unmuted replies both use this playback path.
-    def speak(self, text, voice):
+    def speak(self, text, voice, stop_event=None):
+        # Generate speech using Kokoro and play it through
+        # a controllable stream that supports interruption.
         import sounddevice as sd
+        import numpy as np
+        import threading
+
+        if stop_event is None:
+            stop_event = threading.Event()
+
+        if stop_event.is_set():
+            return False
+
         if self.kokoro is None:
             from kokoro_onnx import Kokoro
             path = ROOT / 'models' / 'kokoro'
-            self.kokoro = Kokoro(str(path / 'kokoro-v1.0.onnx'), str(path / 'voices-v1.0.bin'))
+            self.kokoro = Kokoro(
+                str(path / 'kokoro-v1.0.onnx'),
+                str(path / 'voices-v1.0.bin')
+            )
+
         text = re.sub(r'[*`#_]', '', text).strip()
-        if text:
-            samples, rate = self.kokoro.create(text, voice=voice, speed=0.98, lang='en-gb' if voice.startswith('b') else 'en-us')
-            # Route ULTRON's voice through the selected output device.
-            sd.play(samples, rate, device=self.output_device)
-            sd.wait()
+
+        if not text:
+            return True
+
+        samples, rate = self.kokoro.create(
+            text,
+            voice=voice,
+            speed=0.98,
+            lang='en-gb' if voice.startswith('b') else 'en-us'
+        )
+
+        if stop_event.is_set():
+            return False
+
+        samples = np.asarray(samples, dtype=np.float32).reshape(-1, 1)
+        position = 0
+        finished = threading.Event()
+
+        # Supply audio in small blocks so playback can be
+        # stopped without waiting for the entire reply.
+        def callback(outdata, frames, time, status):
+            nonlocal position
+
+            outdata.fill(0)
+
+            remaining = len(samples) - position
+            count = min(frames, remaining)
+
+            outdata[:count] = samples[position:position + count]
+            position += count
+
+            if position >= len(samples):
+                raise sd.CallbackStop
+
+        with sd.OutputStream(
+            device=self.output_device,
+            samplerate=rate,
+            channels=1,
+            dtype='float32',
+            callback=callback,
+            finished_callback=finished.set
+        ) as stream:
+
+            # Monitor cancellation while the audio plays.
+            # Future speech detection will trigger this signal.
+            while not finished.wait(0.02):
+                if stop_event.is_set():
+                    stream.abort()
+                    return False
+
+        return not stop_event.is_set()
