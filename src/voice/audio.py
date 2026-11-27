@@ -10,6 +10,8 @@ os.environ['ONNX_PROVIDER'] = 'CPUExecutionProvider'
 VOICES = ('bm_george', 'bm_daniel', 'bm_lewis', 'am_onyx', 'am_michael', 'af_heart')
 
 class Audio:
+    # Initialise the speech model references and recording state.
+    # The chat window creates one instance to reuse models across voice turns.
     def __init__(self):
         self.whisper = None
         self.kokoro = None
@@ -18,12 +20,16 @@ class Audio:
         self.count = 0
         self.rate = 16000
 
+    # Open and start a mono microphone stream at the device's native sample rate.
+    # The microphone button calls this at the beginning of each recording.
     def start(self):
         import sounddevice as sd
         self.frames = []
         self.count = 0
         # Use device's native rate; some Windows microphones reject 16 kHz.
         self.rate = int(sd.query_devices(kind='input')['default_samplerate'])
+        # Copy incoming audio blocks into the buffer, up to 60 seconds of samples.
+        # Sounddevice calls this during recording so Stop can collect the captured audio.
         def callback(indata, frames, time, status):
             remaining = self.rate * 60 - self.count
             if remaining > 0:
@@ -38,6 +44,8 @@ class Audio:
             raise
         self.stream = stream
 
+    # Close the input stream and return the captured audio at 16 kHz.
+    # Speech recognition uses the resulting samples as Whisper input.
     def stop(self):
         import numpy as np
         if self.stream is not None:
@@ -55,6 +63,8 @@ class Audio:
             audio = resample_poly(audio, 16000 // divisor, self.rate // divisor).astype(np.float32)
         return audio
 
+    # Convert captured audio to English text with the cached Whisper model.
+    # The microphone worker uses the transcript as the user's chat message.
     def transcribe(self, audio):
         if len(audio) < 4000:
             return ''
@@ -65,6 +75,8 @@ class Audio:
         segments, _ = self.whisper.transcribe(audio, language='en', beam_size=1, vad_filter=True)
         return ' '.join(s.text.strip() for s in segments).strip()
 
+    # Synthesise text with the selected Kokoro voice and play the resulting audio.
+    # Voice previews and unmuted replies both use this playback path.
     def speak(self, text, voice):
         import sounddevice as sd
         if self.kokoro is None:

@@ -18,6 +18,8 @@ BLUE = '#345d99'
 
 
 class Window:
+    # Build the chat window, initialise its state, and start model discovery.
+    # The launcher calls this before entering Tkinter's event loop.
     def __init__(self, root):
         self.root = root
         self.audio = Audio()
@@ -43,7 +45,7 @@ class Window:
         header.grid(row=0, column=0, sticky='ew', pady=(0, 14))
         header.columnconfigure(0, weight=1)
         ttk.Label(header, text='ULTRON', style='Title.TLabel').grid(row=0, column=0, sticky='w')
-        ttk.Label(header, text='LOCAL COMPANION   /   v0.1', style='Muted.TLabel').grid(row=1, column=0, sticky='w')
+        ttk.Label(header, text='LOCAL COMPANION   /   v0.2', style='Muted.TLabel').grid(row=1, column=0, sticky='w')
         self.clear_btn = ttk.Button(header, text='+  New chat', command=self.clear)
         self.clear_btn.grid(row=0, column=1, rowspan=2, sticky='e')
 
@@ -53,8 +55,10 @@ class Window:
         settings.columnconfigure(1, weight=1)
         ttk.Label(settings, text='AI MODEL', style='PanelMuted.TLabel').grid(row=0, column=0, sticky='w', padx=(0, 8))
         ttk.Label(settings, text='VOICE', style='PanelMuted.TLabel').grid(row=0, column=1, sticky='w', padx=(0, 8))
-        self.model = tk.StringVar(value='qwen3.5:4b')
-        self.model_box = ttk.Combobox(settings, textvariable=self.model, state='readonly', width=13, values=('qwen3.5:4b',))
+        # Prefer Gemma for everyday conversations.
+        # Model discovery populates the available alternatives at startup.
+        self.model = tk.StringVar(value='gemma3:4b')
+        self.model_box = ttk.Combobox(settings, textvariable=self.model, state='readonly', width=13, values=('gemma3:4b',))
         self.model_box.grid(row=1, column=0, sticky='ew', padx=(0, 10), pady=(4, 0))
         self.voice = tk.StringVar(value=VOICES[0])
         self.voice_box = ttk.Combobox(settings, textvariable=self.voice, values=VOICES, state='readonly', width=12)
@@ -126,6 +130,8 @@ class Window:
         self.work(self.connect)
         root.protocol('WM_DELETE_WINDOW', self.close)
 
+    # Define the colours, fonts, and interaction states for Tkinter widgets.
+    # Window setup applies these styles before creating the chat controls.
     def configure_styles(self):
         style = ttk.Style(self.root)
         style.theme_use('clam')
@@ -167,6 +173,8 @@ class Window:
                         lightcolor='#39475c', darkcolor='#39475c', arrowcolor=MUTED, arrowsize=12)
         style.map('Vertical.TScrollbar', background=[('active', '#526783')])
 
+    # Append a labelled message and scroll the transcript to it.
+    # Startup messages and queued chat events use this to display updates.
     def append(self, who, text):
         self.log.configure(state='normal')
         self.log.insert('end', who + '\n', who)
@@ -174,38 +182,57 @@ class Window:
         self.log.see('end')
         self.log.configure(state='disabled')
 
+    # Toggle the busy flag and enable or disable chat controls.
+    # Pending work uses this to prevent overlapping requests and settings changes.
     def set_busy(self, value):
         self.busy = value
         for b in (self.send_btn,self.mic_btn,self.clear_btn,self.preview_btn): b.configure(state='disabled' if value else 'normal')
         self.model_box.configure(state='disabled' if value else 'readonly')
 
+    # Start a background thread for the supplied task.
+    # Ollama requests and audio processing use this to keep the window responsive.
     def work(self, task, *args):
+        # Run the task and queue errors and a completion event.
+        # The UI thread polls these events to report failures and re-enable controls.
         def run():
             try: task(*args)
             except Exception as e: self.events.put(('error',str(e)))
             finally: self.events.put(('done',None))
         threading.Thread(target=run,daemon=True).start()
 
+    # Fetch local Ollama models and queue the list for the window.
+    # Startup uses these names to populate the model picker.
     def connect(self):
         names = chat.models()
         if not names: raise RuntimeError('No local models found. Check ollama list and storage path.')
         self.events.put(('models',names))
 
+    # Read the selected model, humour level, voice, and mute state.
+    # Event handlers snapshot these values on the UI thread before starting workers.
     def settings(self):
         return (self.model.get(), self.humor.get(), self.voice.get(), self.mute.get())
 
+    # Read the typed message and dispatch it to the reply worker.
+    # The Send button and Enter key share this handler.
     def send(self):
         if self.busy or self.recording: return
         text = self.entry.get().strip()
         if not text: return
         self.entry.delete(0,'end'); self.set_busy(True); self.work(self.respond,text,self.settings())
 
+    # Generate a reply, update conversation history, and play speech when enabled.
+    # Typed messages and recognised speech use this same conversation flow.
     def respond(self,text,settings):
         model,humor,voice,mute = settings
         self.events.put(('message',('You',text)))
         self.events.put(('status','Responding...'))
         start=time.perf_counter()
-        answer=chat.reply(model,self.history,text,humor)
+        # Generate a conversational reply using the selected
+        # model, conversation history and humour setting.
+        answer = chat.reply(model, self.history, text, humor)
+        # Clean the generated reply before displaying it
+        # and passing it to the speech engine.
+        answer = chat.clean_response(answer)
         self.history.extend([{'role':'user','content':text},{'role':'assistant','content':answer}]); self.history=self.history[-16:]
         elapsed=time.perf_counter()-start
         self.events.put(('message',('ULTRON',answer)))
@@ -214,6 +241,8 @@ class Window:
             self.audio.speak(answer,voice)
         self.events.put(('timing',f'Last AI response: {elapsed:.1f}s'))
 
+    # Toggle microphone recording and dispatch speech recognition when recording ends.
+    # The microphone button and the recording timeout both use this handler.
     def mic(self):
         if self.busy: return
         if not self.recording:
@@ -227,37 +256,65 @@ class Window:
             self.recording=False; self.mic_btn.configure(text='Start mic'); self.set_busy(True)
             self.work(self.recognize,self.settings())
 
+    # Stop recording, transcribe the audio, and send any recognised text.
+    # The microphone worker uses this to turn speech into a normal chat message.
     def recognize(self,settings):
         self.events.put(('status','Transcribing (first use may download Whisper)...'))
         text=self.audio.transcribe(self.audio.stop())
         if text: self.respond(text,settings)
         else: self.events.put(('message',('System','No clear speech detected. Try again.')))
 
+    # Play a sample using the selected voice.
+    # The Test voice button lets the user hear a voice before using it in chat.
     def preview(self):
         if self.busy or self.recording: return
         self.set_busy(True); self.status.set('Testing voice...'); self.work(self.audio.speak,'Hey. Everything seems to be working. What shall we talk about?',self.voice.get())
 
+    # Clear conversation history and reset the transcript.
+    # New chat uses this so the next reply starts without the previous context.
     def clear(self):
         if self.busy or self.recording: return
         self.history=[]; self.log.configure(state='normal'); self.log.delete('1.0','end'); self.log.configure(state='disabled'); self.append('System','New conversation started.')
 
+    # Apply queued worker events and schedule the next poll.
+    # Tkinter runs this on its UI thread so workers can report results safely.
     def poll(self):
+        # Processes events from background workers on the main
+        # UI thread, allowing safe updates to application settings.
         try:
             while True:
-                kind,value=self.events.get_nowait()
-                if kind=='message': self.append(*value)
-                elif kind=='error': self.append('System',value); self.status.set('Error — see chat')
-                elif kind in ('status','timing'): self.status.set(value)
-                elif kind=='models':
-                    self.model_box.configure(values=value)
-                    if self.model.get() not in value: self.model.set(value[0])
-                    self.status.set('Ready')
-                elif kind=='done':
-                    self.set_busy(False)
-                    if not self.status.get().startswith(('Last AI','Error')): self.status.set('Ready')
-        except queue.Empty: pass
-        self.poll_timer = self.root.after(80,self.poll)
+                kind, value = self.events.get_nowait()
 
+                if kind == 'message':
+                    self.append(*value)
+
+                elif kind == 'error':
+                    self.append('System', value)
+                    self.status.set('Error — see chat')
+
+                elif kind in ('status', 'timing'):
+                    self.status.set(value)
+
+                elif kind == 'models':
+                    self.model_box.configure(values=value)
+                    if self.model.get() not in value:
+                        self.model.set(value[0])
+                    self.status.set('Ready')
+
+                elif kind == 'done':
+                    self.set_busy(False)
+                    if not self.status.get().startswith(
+                        ('Last AI', 'Error')
+                    ):
+                        self.status.set('Ready')
+
+        except queue.Empty:
+            pass
+
+        self.poll_timer = self.root.after(80, self.poll)
+
+    # Stop active recording, cancel timers, and close the window when idle.
+    # The window manager calls this to release the microphone and UI resources.
     def close(self):
         if self.busy:
             self.status.set('Please finish the current turn before closing.'); return
