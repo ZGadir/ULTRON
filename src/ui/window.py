@@ -389,6 +389,8 @@ class Window:
         def interrupt():
             # Cancel playback while the microphone continues
             # recording the user's interruption.
+            if self.hands_free_stop.is_set():
+                return
             cancel.set()
             self.events.put(('status', 'Interrupted | Listening...'))
 
@@ -401,12 +403,12 @@ class Window:
                 on_speech=interrupt,
                 idle_stop_event=finished
             )
+        except Exception:
+            cancel.set()
+            raise
         finally:
-            # Ensure playback stops and the worker closes before
-            # another conversation turn begins.
-            if not finished.is_set():
-                cancel.set()
-
+            # Disabling hands-free closes microphone monitoring only.
+            # Keep the current playback worker alive until the reply ends.
             worker.join()
 
         if errors:
@@ -422,7 +424,7 @@ class Window:
             self.hands_free_stop.set()
             self.hands_free_btn.configure(text='Hands-free: OFF')
             self.set_busy(self.busy)
-            self.status.set('Stopping hands-free...')
+            self.status.set('Hands-free off')
             return
 
         if self.busy or self.recording:

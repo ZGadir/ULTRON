@@ -1,13 +1,25 @@
 from pathlib import Path
 import os
-import re
 
-ROOT = Path(__file__).resolve().parents[3]
+from .chatterbox_client import ChatterboxClient, CUSTOM_VOICES
+from .segments import speech_segments
+
+ROOT = Path(__file__).resolve().parents[4]
 # project/src/voice/audio.py -> ULTRON root
 os.environ.setdefault('HF_HOME', str(ROOT / 'cache' / 'huggingface'))
 os.environ['ONNX_PROVIDER'] = 'CPUExecutionProvider'
 
-VOICES = ('bm_george', 'bm_daniel', 'bm_lewis', 'am_onyx', 'am_michael', 'af_heart')
+DEFAULT_RECORDING_LIMIT_SECONDS = 120
+
+VOICES = (
+    *CUSTOM_VOICES,
+    'bm_george',
+    'bm_daniel',
+    'bm_lewis',
+    'am_onyx',
+    'am_michael',
+    'af_heart',
+)
 
 class Audio:
     # Initialise the speech model references and recording state.
@@ -15,6 +27,7 @@ class Audio:
     def __init__(self):
         self.whisper = None
         self.kokoro = None
+        self.chatterbox = ChatterboxClient()
         self.stream = None
         self.frames = []
         self.count = 0
@@ -111,6 +124,13 @@ class Audio:
         )['default_samplerate'])
 
         block_size = int(rate * 0.03)
+        try:
+            limit_seconds = int(os.getenv('ULTRON_RECORDING_LIMIT_SECONDS', ''))
+        except ValueError:
+            limit_seconds = DEFAULT_RECORDING_LIMIT_SECONDS
+        if limit_seconds <= 0:
+            limit_seconds = DEFAULT_RECORDING_LIMIT_SECONDS
+        recording_limit = limit_seconds * rate
 
         # Preserve recent audio to avoid losing the first
         # words when an interruption is detected.
@@ -122,6 +142,36 @@ class Audio:
         silence = 0
         waited = 0
         recorded = 0
+        diagnostics = os.getenv('ULTRON_LISTEN_DIAGNOSTICS') == '1'
+        detector = None
+        probability = None
+        peak_probability = None
+        onset_probability = None
+        active = False
+
+        def log_fallback(error):
+            if diagnostics:
+                print(f'[Listen] detector=rms fallback={type(error).__name__}', flush=True)
+
+        if os.getenv('ULTRON_VAD', 'silero').lower() == 'silero':
+            try:
+                from .speech_vad import StreamingSilero
+                detector = StreamingSilero(rate)
+            except Exception as error:
+                log_fallback(error)
+
+        def log_end(reason):
+            if diagnostics:
+                mode = 'barge-in' if on_speech is not None else 'hands-free'
+                print(
+                    f'[Listen] mode={mode} reason={reason} '
+                    f'waited={waited / rate:.3f}s recorded={recorded / rate:.3f}s '
+                    f'below_threshold={silence / rate:.3f}s rms_threshold={threshold:.3f} '
+                    f'detector={"silero" if detector is not None else "rms"} '
+                    f'speech_probability={probability} peak_probability={peak_probability} '
+                    f'onset_probability={onset_probability} recording_limit={limit_seconds}s',
+                    flush=True
+                )
 
         with sd.InputStream(
             device=self.input_device,
@@ -134,26 +184,48 @@ class Audio:
             while True:
                 # Cancel listening when hands-free mode is disabled.
                 if stop_event is not None and stop_event.is_set():
+                    log_end('cancelled')
                     return np.array([], dtype=np.float32)
 
                 # Stop monitoring when playback finishes,
                 # unless the user has already started speaking.
                 if not started and idle_stop_event is not None:
                     if idle_stop_event.is_set():
+                        log_end('playback_finished_without_speech')
                         return np.array([], dtype=np.float32)
 
                 block, _ = stream.read(block_size)
+                if stop_event is not None and stop_event.is_set():
+                    log_end('cancelled')
+                    return np.array([], dtype=np.float32)
 
-                volume = float(np.sqrt(np.mean(block ** 2)))
-                active = volume >= threshold
+                scored = True
+                if detector is not None:
+                    try:
+                        score = detector.probability(block)
+                    except Exception as error:
+                        log_fallback(error)
+                        detector = None
+                        consecutive = 0
+                    else:
+                        scored = score is not None
+                        if scored:
+                            probability = score
+                            peak_probability = max(score, peak_probability or 0.0)
+                            active = score >= (0.35 if started else 0.5)
+                if detector is None:
+                    volume = float(np.sqrt(np.mean(block ** 2)))
+                    active = volume >= threshold
 
                 if not started:
                     recent.append(block.copy())
                     waited += len(block)
-                    consecutive = consecutive + 1 if active else 0
+                    if scored:
+                        consecutive = consecutive + 1 if active else 0
 
                     if consecutive >= 3:
                         started = True
+                        onset_probability = probability if detector is not None else None
                         chunks.extend(recent)
 
                         # Trigger playback cancellation while
@@ -162,13 +234,16 @@ class Audio:
                             on_speech()
 
                     elif idle_stop_event is None and waited >= rate * 15:
+                        log_end('no_speech_timeout')
                         return np.array([], dtype=np.float32)
                 else:
+                    block = block[:recording_limit - recorded]
                     chunks.append(block.copy())
                     recorded += len(block)
                     silence = 0 if active else silence + len(block)
 
-                    if silence >= rate * 1.5 or recorded >= rate * 30:
+                    if silence >= rate * 1.5 or recorded >= recording_limit:
+                        log_end('silence_timeout' if silence >= rate * 1.5 else 'recording_limit')
                         break
 
         if not chunks:
@@ -200,78 +275,124 @@ class Audio:
         segments, _ = self.whisper.transcribe(audio, language='en', beam_size=1, vad_filter=True)
         return ' '.join(s.text.strip() for s in segments).strip()
 
-    # Synthesise text with the selected Kokoro voice and play the resulting audio.
-    # Voice previews and unmuted replies both use this playback path.
-    def speak(self, text, voice, stop_event=None):
-        # Generate speech using Kokoro and play it through
-        # a controllable stream that supports interruption.
-        import sounddevice as sd
-        import numpy as np
-        import threading
+    def _synthesise(self, text, voice):
+        # Route custom voices through Chatterbox while retaining
+        # Kokoro for lightweight preset voices.
+        if voice in CUSTOM_VOICES:
+            samples, rate = self.chatterbox.generate(text, voice)
+        else:
+            if self.kokoro is None:
+                from kokoro_onnx import Kokoro
 
-        if stop_event is None:
-            stop_event = threading.Event()
+                path = ROOT / 'models' / 'kokoro'
+                legacy = ROOT / 'project' / 'models' / 'kokoro'
+                assets = ('kokoro-v1.0.onnx', 'voices-v1.0.bin')
+                if (not all((path / name).is_file() for name in assets)
+                        and all((legacy / name).is_file() for name in assets)):
+                    path = legacy
+                self.kokoro = Kokoro(
+                    str(path / 'kokoro-v1.0.onnx'),
+                    str(path / 'voices-v1.0.bin')
+                )
 
-        if stop_event.is_set():
-            return False
-
-        if self.kokoro is None:
-            from kokoro_onnx import Kokoro
-            path = ROOT / 'models' / 'kokoro'
-            self.kokoro = Kokoro(
-                str(path / 'kokoro-v1.0.onnx'),
-                str(path / 'voices-v1.0.bin')
+            samples, rate = self.kokoro.create(
+                text,
+                voice=voice,
+                speed=0.98,
+                lang='en-gb' if voice.startswith('b') else 'en-us'
             )
 
-        text = re.sub(r'[*`#_]', '', text).strip()
+        return samples, rate
 
-        if not text:
-            return True
+    def speak(self, text, voice, stop_event=None):
+        import queue
+        import threading
+        import numpy as np
+        import sounddevice as sd
 
-        samples, rate = self.kokoro.create(
-            text,
-            voice=voice,
-            speed=0.98,
-            lang='en-gb' if voice.startswith('b') else 'en-us'
-        )
+        cancel = stop_event if stop_event is not None else threading.Event()
+        parts = speech_segments(text)
+        if cancel.is_set() or not parts:
+            return not cancel.is_set()
 
-        if stop_event.is_set():
+        def synthesise(part):
+            samples, rate = self._synthesise(part, voice)
+            samples = np.asarray(samples, dtype=np.float32).reshape(-1)
+            if not len(samples):
+                raise ValueError("Voice engine returned empty audio.")
+            return samples, rate
+
+        try:
+            first, rate = synthesise(parts[0])
+        except Exception:
+            if cancel.is_set():
+                return False
+            raise
+        if cancel.is_set():
             return False
 
-        samples = np.asarray(samples, dtype=np.float32).reshape(-1, 1)
-        position = 0
+        # All buffers belong to this reply. Only the callback owns the cursor.
+        ready = queue.SimpleQueue()
+        ready.put((first, len(parts) == 1))
+        started = threading.Event()
         finished = threading.Event()
+        current = None
+        position = 0
+        last = False
 
-        # Supply audio in small blocks so playback can be
-        # stopped without waiting for the entire reply.
-        def callback(outdata, frames, time, status):
-            nonlocal position
-
+        def callback(outdata, frames, timing, status):
+            nonlocal current, position, last
             outdata.fill(0)
+            written = 0
+            while written < frames:
+                if cancel.is_set():
+                    raise sd.CallbackAbort
+                if current is None:
+                    try:
+                        current, last = ready.get_nowait()
+                    except queue.Empty:
+                        return  # Leave silence until synthesis catches up.
+                    position = 0
+                    started.set()
+                count = min(frames - written, len(current) - position)
+                outdata[written:written + count, 0] = current[position:position + count]
+                position += count
+                written += count
+                if position == len(current):
+                    current = None
+                    if last:
+                        raise sd.CallbackStop
 
-            remaining = len(samples) - position
-            count = min(frames, remaining)
+        with sd.OutputStream(device=self.output_device, samplerate=rate,
+                             channels=1, dtype='float32', callback=callback,
+                             finished_callback=finished.set) as stream:
+            try:
+                for index, part in enumerate(parts[1:], 1):
+                    # Start one successor only when its predecessor reaches output.
+                    while not started.wait(0.02):
+                        if cancel.is_set():
+                            return False
+                        if finished.is_set():
+                            raise RuntimeError("Audio stream stopped during playback.")
+                    started.clear()
+                    if cancel.is_set():
+                        return False
+                    samples, next_rate = synthesise(part)
+                    if cancel.is_set():
+                        return False
+                    if next_rate != rate:
+                        raise ValueError("Voice engine changed sample rate during a reply.")
+                    ready.put((samples, index == len(parts) - 1))
 
-            outdata[:count] = samples[position:position + count]
-            position += count
-
-            if position >= len(samples):
-                raise sd.CallbackStop
-
-        with sd.OutputStream(
-            device=self.output_device,
-            samplerate=rate,
-            channels=1,
-            dtype='float32',
-            callback=callback,
-            finished_callback=finished.set
-        ) as stream:
-
-            # Monitor cancellation while the audio plays.
-            # Future speech detection will trigger this signal.
-            while not finished.wait(0.02):
-                if stop_event.is_set():
-                    stream.abort()
+                while not finished.wait(0.02):
+                    if cancel.is_set():
+                        return False
+            except Exception:
+                stream.abort()
+                if cancel.is_set():
                     return False
-
-        return not stop_event.is_set()
+                raise
+            finally:
+                if cancel.is_set():
+                    stream.abort()
+        return not cancel.is_set()
