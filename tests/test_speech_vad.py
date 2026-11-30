@@ -56,14 +56,15 @@ class ListenerVADTests(unittest.TestCase):
         return result, console.getvalue()
 
     def test_silero_keeps_quiet_speech_and_pause_in_same_capture(self):
-        scores = [.01, .9, None, .8, .7] + [.04] * 40 + [.4] + [.01] * 50
+        scores = [.01, .9, None, .8, .7] + [.04] * 60 + [.4] + [.01] * 67
         detector = Mock()
         detector.probability.side_effect = scores
-        levels = [.001, .002, .003, .004, .005] + [.0] * 40 + [.006] + [.0] * 50
+        levels = [.001, .002, .003, .004, .005] + [.0] * 60 + [.006] + [.0] * 67
         result, log = self.capture(detector, levels)
         np.testing.assert_allclose(result.reshape(-1, 480)[:5, 0], levels[:5])
         self.assertEqual(len(result), len(levels) * 480)
         self.assertIn('reason=silence_timeout', log)
+        self.assertIn('below_threshold=2.010s', log)
         self.assertIn('detector=silero', log)
         self.assertIn('peak_probability=0.9', log)
         self.assertIn('onset_probability=0.7', log)
@@ -71,10 +72,19 @@ class ListenerVADTests(unittest.TestCase):
     def test_scoring_failure_falls_back_without_losing_preroll(self):
         detector = Mock()
         detector.probability.side_effect = [.01, RuntimeError('inference failed')]
-        result, log = self.capture(detector, [.002] + [.1] * 3 + [.0] * 50)
+        result, log = self.capture(detector, [.002] + [.1] * 3 + [.0] * 67)
         self.assertAlmostEqual(float(result[0]), .002)
         self.assertIn('detector=rms fallback=RuntimeError', log)
         self.assertIn('reason=silence_timeout', log)
+
+    def test_invalid_silence_timeout_uses_default(self):
+        for value in ('invalid', '0', '-1', 'nan', 'inf'):
+            with self.subTest(value=value):
+                result, log = self.capture(None, [.1] * 3 + [.0] * 67, {
+                    'ULTRON_VAD': 'rms', 'ULTRON_SILENCE_TIMEOUT_SECONDS': value,
+                })
+                self.assertEqual(len(result), 70 * 480)
+                self.assertIn('silence_timeout=2s', log)
 
     def test_default_limit_bounds_active_speech_and_preserves_preroll(self):
         detector = Mock()

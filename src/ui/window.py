@@ -375,46 +375,62 @@ class Window:
         # Run playback and microphone monitoring simultaneously
         # during hands-free replies.
         cancel = threading.Event()
+        pause = threading.Event()
         finished = threading.Event()
         errors = []
+        confirmed = None
 
         def playback():
             try:
-                self.audio.speak(text, voice, stop_event=cancel)
+                self.audio.speak(text, voice, stop_event=cancel, pause_event=pause)
             except Exception as error:
                 errors.append(error)
             finally:
                 finished.set()
 
         def interrupt():
-            # Cancel playback while the microphone continues
+            # Pause playback while the microphone continues
             # recording the user's interruption.
             if self.hands_free_stop.is_set():
                 return
-            cancel.set()
+            pause.set()
             self.events.put(('status', 'Interrupted | Listening...'))
 
         worker = threading.Thread(target=playback, daemon=True)
         worker.start()
 
         try:
-            samples = self.audio.listen_once(
-                stop_event=self.hands_free_stop,
-                on_speech=interrupt,
-                idle_stop_event=finished
-            )
+            while not finished.is_set() and not self.hands_free_stop.is_set():
+                samples = self.audio.listen_once(
+                    stop_event=self.hands_free_stop,
+                    on_speech=interrupt,
+                    idle_stop_event=finished
+                )
+                if not pause.is_set() or self.hands_free_stop.is_set():
+                    break
+                if len(samples):
+                    self.events.put(('status', 'Checking interruption...'))
+                    interruption = self.audio.transcribe(samples, interruption=True)
+                    if interruption and not self.hands_free_stop.is_set():
+                        confirmed = interruption
+                        cancel.set()
+                        break
+                pause.clear()
+                if not finished.is_set() and not self.hands_free_stop.is_set():
+                    self.events.put(('status', 'Speaking...'))
         except Exception:
             cancel.set()
             raise
         finally:
             # Disabling hands-free closes microphone monitoring only.
             # Keep the current playback worker alive until the reply ends.
+            pause.clear()
             worker.join()
 
         if errors:
             raise errors[0]
 
-        return samples
+        return confirmed
 
     def toggle_hands_free(self):
         # Start or cancel continuous voice conversations
@@ -448,22 +464,15 @@ class Window:
             stop_event=self.hands_free_stop
         )
 
-        # Process interruptions as new messages without
-        # discarding their previously recorded audio.
-        while samples is not None and len(samples) > 0:
+        if not len(samples) or self.hands_free_stop.is_set():
+            return
 
-            if self.hands_free_stop.is_set():
-                return
-
-            self.events.put(('status', 'Transcribing...'))
-            text = self.audio.transcribe(samples)
-
-            if not text or self.hands_free_stop.is_set():
-                return
-
-            samples = self.respond(
-                text, settings, barge_in=True
-            )
+        self.events.put(('status', 'Transcribing...'))
+        text = self.audio.transcribe(samples)
+        # Playback returns only confirmed transcripts, so each utterance is
+        # transcribed once and a rejected interruption creates no chat turn.
+        while text and not self.hands_free_stop.is_set():
+            text = self.respond(text, settings, barge_in=True)
 
     # Toggle microphone recording and dispatch speech recognition when recording ends.
     # The microphone button and the recording timeout both use this handler.
